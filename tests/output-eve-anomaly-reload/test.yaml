@@ -1,0 +1,21 @@
+requires:
+  pcap: false
+  command: [python3]
+  lambda: "sys.platform.startswith('linux')"
+
+command: |
+  python3 "${TEST_DIR}/exercise.py" "${SRCDIR}/src/suricata" "${OUTPUT_DIR}"
+
+checks:
+  - filter:
+      filename: anomalies.json
+      count: 3
+      match:
+        event_type: anomaly
+        anomaly.event: decoder.icmpv4.unknown_type
+  - filter:
+      filename: anomalies.json
+      count: 2
+      match:
+        event_type: anomaly
+        anomaly.event: REQUEST_FIELD_MISSING_COLON
