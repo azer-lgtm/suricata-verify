@@ -58,6 +58,10 @@ Or to run a single test:
 ```
 requires:
 
+  # For custom commands that need Unix socket support and the path to
+  # the suricatasc client in the SURICATASC environment variable.
+  unix-socket: true
+
   # Require a minimum version of Suricata.
   min-version: 8.0.0
 
