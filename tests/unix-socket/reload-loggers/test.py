@@ -55,9 +55,16 @@ def startup_checks():
         ([eve(**(dormant | {"id": None}))], "requires an id"),
         ([eve(**(dormant | {"id": "audit\0tail"}))], "id"),
         ([eve(**(dormant | {"filename": ""}))], "filename"),
+        ([eve(**(dormant | {"filename": "never/audit.json\0bad"}))], "filename"),
+        ([eve(**(dormant | {"reload": "no\0bad"}))], "boolean value"),
+        ([eve(**(dormant | {"enabled": "yes\0bad"}))], "boolean value"),
+        ([eve(**(dormant | {"filetype": "regular\0bad"}))], "regular file"),
+        ([eve(**(dormant | {"types": ["alert\0bad"]}))], "event type name"),
         ([eve(**(dormant | {"filename": ["audit.json"]}))], "filename"),
         ([eve(**(dormant | {"enabled": True})),
           eve(**(dormant | {"enabled": True}))], "duplicate output id audit"),
+        ([eve(**dormant), eve(id="audit", enabled=True, filename="never/conflict.json",
+                              types=["alert"])], "duplicate output id audit"),
         ([eve(**(dormant | {"filetype": "redis"}))], "regular file"),
         ([eve(**(dormant | {"type": "unix_stream"}))], "regular file"),
         ([eve(**(dormant | {"threaded": True}))], "regular file"),
@@ -197,6 +204,11 @@ class Engine:
             expected_path = self.directory / "always.json"
         wait_for(lambda: port in ports(expected_path), f"UDP alert {port} in {expected_path}")
 
+    def queue_fixture(self, prefix, generation):
+        path = self.directory / f"{prefix}-{generation}.pcap"
+        shutil.copyfile(Path(__file__).with_name(path.name), path)
+        self.queue_capture(path)
+
     def queue_capture(self, staging):
         # Preserve increasing mtime between captures while bypassing the
         # engine's delay for files that may still be in the process of writing.
@@ -282,6 +294,11 @@ def transitions(engine, reverse):
         audit.mkdir()
         engine.reload(id, "NOK", "cannot open")
         audit.rmdir()
+        os.mkfifo(audit)
+        engine.reload(id, "NOK", "cannot open")
+        with os.fdopen(os.open(audit, os.O_RDONLY | os.O_NONBLOCK), "rb"):
+            engine.reload(id, "NOK", "cannot open")
+        audit.unlink()
         seed = {"dest_port": 9000}
         audit.write_text(json.dumps(seed) + "\n")
 
@@ -303,6 +320,10 @@ def transitions(engine, reverse):
             ]:
                 engine.yaml.write_text("%YAML 1.1\n---\n" + config)
                 engine.reload(id, "NOK", reason)
+            engine.yaml.write_text(original_yaml + 'outputs.0.eve-log.enabled: "no\\0bad"\n')
+            engine.reload(id, "NOK", "valid enabled boolean")
+            rewrite(changed | {"id": id + "\0tail"})
+            engine.reload(id, "NOK", "no EVE entry")
             write_config(engine.yaml, [active])
             engine.reload(id, "NOK", "no EVE entry")
             write_config(engine.yaml, [active, eve(**changed), eve(**changed)])
@@ -364,6 +385,23 @@ def transitions(engine, reverse):
     )
     assert [row["dest_port"] for row in ordinary] == expected_ordinary
     assert all("metadata" not in row["alert"] for row in ordinary)
+
+
+def included_target(engine, _):
+    include = engine.directory / "outputs.yaml"
+    target = dict(id="audit", reload=True, enabled=False, filename="audit.json", types=["alert"])
+    write_config(engine.yaml, [])
+    write_config(include, [eve(**target)])
+    audit = engine.directory / "audit.json"
+    with engine.run("--include", include):
+        target["enabled"] = True
+        write_config(include, [eve(**target)])
+        engine.reload("audit")
+        engine.send(10401, audit)
+        include.unlink()
+        engine.reload("audit", "NOK", "no EVE entry")
+        engine.send(10402, audit)
+    assert ports(audit) == [10401, 10402]
 
 
 def two_reloadable_instances(engine, _):
@@ -460,7 +498,7 @@ def reload_event_types(engine, _):
     paths = {kind: engine.directory / f"{kind}.json" for kind in event_types}
     configs = {
         kind: dict(id=kind, reload=True, enabled=False, filename=paths[kind].name,
-                   types=[{"stream": {"all": True}}] if kind == "stream" else [kind])
+                   types=[kind])
         for kind in event_types
     }
 
@@ -475,9 +513,7 @@ def reload_event_types(engine, _):
             engine.reload(kind)
 
     def capture(generation, expected):
-        path = engine.directory / f"protocols-{generation}.pcap"
-        shutil.copyfile(Path(__file__).with_name(f"traffic-{generation}.pcap"), path)
-        engine.queue_capture(path)
+        engine.queue_fixture("traffic", generation)
         for kind, count in expected.items():
             wait_for(lambda kind=kind, count=count: event_count(paths[kind], kind) == count,
                      f"{count} {kind} events after capture {generation}")
@@ -512,49 +548,40 @@ def reload_event_types(engine, _):
         assert event_count(paths[kind], kind) == expected, kind
 
 
+def reload_single_event_type(engine, kind, event_type, fixture, per_capture, options=()):
+    path = engine.directory / f"{kind}.json"
+    event_config = {"stream": {"all": True}} if kind == "stream" else kind
+    output = dict(id=kind, reload=True, enabled=False, append=True,
+                  filename=path.name, types=[event_config])
+    write_config(engine.yaml, [eve(**output)])
+    expected = 0
+    with engine.run(*options):
+        for generation, enabled in enumerate((True, False, True)):
+            output["enabled"] = enabled
+            write_config(engine.yaml, [eve(**output)])
+            engine.reload(kind)
+            engine.queue_fixture(fixture, generation)
+            if enabled:
+                expected += per_capture
+            wait_for(lambda: event_count(path, event_type) == expected,
+                     f"{expected} {event_type} events after capture {generation}")
+
+        # Exclude replacement flows and synthetic stream events emitted at shutdown.
+        output["enabled"] = False
+        write_config(engine.yaml, [eve(**output)])
+        engine.reload(kind)
+    assert event_count(path, event_type) == expected
+
+
 def reload_flow_events(engine, _):
-    flow_path = engine.directory / "flow.json"
-
-    def write_state(enabled):
-        write_config(engine.yaml, [eve(id="flow", reload=True, enabled=enabled,
-                                      append=True, filename=flow_path.name, types=["flow"])])
-
-    def process(generation, enabled, expected):
-        write_state(False)
-        with engine.run():
-            write_state(enabled)
-            engine.reload("flow")
-            capture = engine.directory / f"flow-{generation}.pcap"
-            shutil.copyfile(Path(__file__).with_name(f"traffic-{generation}.pcap"), capture)
-            engine.queue_capture(capture)
-        assert event_count(flow_path, "flow") == expected
-
-    process(0, True, 4)
-    process(1, False, 4)
-    process(2, True, 8)
+    reload_single_event_type(engine, "flow", "flow", "flow", 1)
+    flows = records(engine.directory / "flow.json")
+    assert [row["src_port"] for row in flows] == [10000, 10002], flows
 
 
 def reload_stream_events(engine, _):
-    stream_path = engine.directory / "stream.json"
-
-    def write_state(enabled):
-        write_config(engine.yaml, [eve(id="stream", reload=True, enabled=enabled,
-                                      append=True, filename=stream_path.name,
-                                      types=[{"stream": {"all": True}}])])
-
-    def process(generation, enabled, expected):
-        write_state(False)
-        with engine.run("--set", "stream.bypass=yes"):
-            write_state(enabled)
-            engine.reload("stream")
-            capture = engine.directory / f"stream-{generation}.pcap"
-            shutil.copyfile(Path(__file__).with_name(f"traffic-{generation}.pcap"), capture)
-            engine.queue_capture(capture)
-        assert event_count(stream_path, "stream_tcp") == expected
-
-    process(0, True, 489)
-    process(1, False, 489)
-    process(2, True, 978)
+    reload_single_event_type(engine, "stream", "stream_tcp", "traffic", 483,
+                             ("--set", "stream.bypass=yes"))
 
 
 def main():
@@ -562,6 +589,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sv-reload-") as tmp:
         sock = Path(tmp) / "socket"
         for name, check, flag in [
+            ("included-target", included_target, None),
             ("forward", transitions, False),
             ("reverse", transitions, True),
             ("pinned-off", pinned_enabled, False),

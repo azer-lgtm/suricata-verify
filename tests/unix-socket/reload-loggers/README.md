@@ -9,6 +9,7 @@ The checks cover the command protocol, startup eligibility, priority of
 startup overrides, failed opens and rotation recovery, and alert isolation
 and rule metadata across state changes. A multi-stage scenario toggles the
 FTP, HTTP, RDP and SSH EVE outputs in one process while checking cumulative
-counts. Flow and stream outputs each have on, off and on runs with exact
-cumulative counts. The flow checks use clean Suricata shutdowns because
-offline flow records are emitted when the engine closes and flushes flows.
+counts. The flow and stream cases each enable, disable and re-enable one
+output in the same process. Each synthetic flow capture reuses a closed
+TCP tuple to produce a flow record before the next reload. The test
+disables logging before shutdown to exclude the replacement sessions.

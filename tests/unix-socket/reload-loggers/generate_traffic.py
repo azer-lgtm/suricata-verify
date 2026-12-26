@@ -2,8 +2,8 @@
 
 """Build the checked-in protocol conversations for reload-loggers tests.
 
-Run with ``python3 generate_traffic.py`` to regenerate traffic-0.pcap through
-traffic-4.pcap. This script needs Scapy; the Verify test itself uses the
+Run with ``python3 generate_traffic.py`` to regenerate the traffic and
+flow fixtures. This script needs Scapy; the Verify test itself uses the
 checked-in PCAPs and does not need Scapy installed at runtime.
 """
 
@@ -92,9 +92,9 @@ def make_capture(path, generation):
             if {tcp.sport, tcp.dport} != {original_client_port, service}:
                 continue
             if tcp.sport == original_client_port:
-                tcp.sport = (23000 if service == 3389 else 24000) + offset
+                tcp.sport = client_port
             elif tcp.dport == original_client_port:
-                tcp.dport = (23000 if service == 3389 else 24000) + offset
+                tcp.dport = client_port
             packet[IP].src = "192.0.2.10" if tcp.sport != service else "198.51.100.20"
             packet[IP].dst = "192.0.2.10" if tcp.dport != service else "198.51.100.20"
             packet[IP].chksum = None
@@ -132,8 +132,29 @@ def make_capture(path, generation):
     wrpcap(str(path), packets)
 
 
+def make_flow_capture(path, generation):
+    """Reuse a closed TCP tuple to emit one flow before the next reload."""
+    packets = []
+    port = 10000 + generation
+    for seq in (100, 200):
+        packets.extend([
+            IP(src="192.0.2.1", dst="198.51.100.1") /
+            TCP(sport=port, dport=80, flags="S", seq=seq),
+            IP(src="198.51.100.1", dst="192.0.2.1") /
+            TCP(sport=80, dport=port, flags="RA", ack=seq + 1),
+        ])
+    frames = []
+    for index, packet in enumerate(packets):
+        frame = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / packet
+        frame.time = 1_700_000_000 + generation + index * 0.01
+        frames.append(frame)
+    wrpcap(str(path), frames)
+
+
 def main():
     directory = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent
+    for generation in range(3):
+        make_flow_capture(directory / f"flow-{generation}.pcap", generation)
     for generation in range(5):
         make_capture(directory / f"traffic-{generation}.pcap", generation)
 
