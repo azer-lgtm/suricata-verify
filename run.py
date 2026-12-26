@@ -672,7 +672,7 @@ class TestRunner:
                             env=self.build_env())
 
     def check_unix_socket(self):
-        if "unix-commands" in self.config:
+        if "unix-commands" in self.config or self.config.get("requires", {}).get("unix-socket"):
             if HAS_SURICATA_SC is None:
                 raise UnsatisfiedRequirementError("skipping unix socket tests")
             elif not HAS_SURICATA_SC:
@@ -721,7 +721,8 @@ class TestRunner:
 
     def check_requires(self):
         requires = self.config.get("requires", {})
-        check_requires(requires, self.suricata_config, self.directory)
+        common_requires = {key: value for key, value in requires.items() if key != "unix-socket"}
+        check_requires(common_requires, self.suricata_config, self.directory)
         for key in requires:
             if key == "min-version":
                 self.version["min"] = requires["min-version"]
@@ -757,6 +758,9 @@ class TestRunner:
         env["TZ"] = "UTC"
         env["TEST_DIR"] = self.directory
         env["OUTPUT_DIR"] = self.output
+        if (self.config.get("requires", {}).get("unix-socket") or
+                "unix-commands" in self.config) and HAS_SURICATA_SC:
+            env["SURICATASC"] = os.path.abspath(suricatasc_bin)
         if not "ASAN_OPTIONS" in env:
             env["ASAN_OPTIONS"] = "detect_leaks=1"
         if self.config.get("env"):

@@ -1,0 +1,7 @@
+requires:
+  pcap: false
+  features:
+    - UNIX_SOCKET
+  unix-socket: true
+command: |
+  python3 "${TEST_DIR}/test.py"
