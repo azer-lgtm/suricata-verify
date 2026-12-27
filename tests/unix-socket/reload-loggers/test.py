@@ -199,7 +199,10 @@ class Engine:
                 if process.poll() is None:
                     self.request("shutdown")
                 assert process.wait(timeout=15) == 0, self.log.read_text()
-                assert not self.socket.exists()
+                # 8.0.5 unlinks the socket at startup. Check that the old
+                # listener has stopped before reusing the test path.
+                with socket.socket(socket.AF_UNIX) as probe:
+                    assert probe.connect_ex(str(self.socket)) in (errno.ENOENT, errno.ECONNREFUSED)
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -279,11 +282,13 @@ def check_arguments(engine):
     engine.reload("always", "NOK", "always")
 
 
-def rotate_into_directory(engine, audit):
+def rotate_into_directory(engine, audit, probe_port):
     audit.mkdir()
     error = f'Error opening file: "{audit}"'
     attempts = engine.log.read_text().count(error)
     engine.request("reopen-log-files")
+    # Suricata 8.0.5 handles the rotation flag on the next write.
+    engine.send(probe_port)
     wait_for(lambda: engine.log.read_text().count(error) > attempts, "rotation open failure")
 
 
@@ -382,7 +387,7 @@ def transitions(engine, *, reverse, append):
         rewrite(changed)
         engine.reload(id)
         audit.rename(original)
-        rotate_into_directory(engine, audit)
+        rotate_into_directory(engine, audit, 10105)
         engine.reload(id, "NOK", "cannot open")
         audit.rmdir()
         original.rename(audit)
@@ -391,7 +396,7 @@ def transitions(engine, *, reverse, append):
 
         if not reverse:
             audit.rename(original)
-            rotate_into_directory(engine, audit)
+            rotate_into_directory(engine, audit, 10106)
             rewrite(changed | {"enabled": False})
             engine.reload(id)
             audit.rmdir()
@@ -407,9 +412,12 @@ def transitions(engine, *, reverse, append):
     for alert in records(audit)[1:]:
         assert alert["alert"]["metadata"]["purpose"] == ["reload_test"], alert
     ordinary = records(engine.directory / "always.json")
-    expected_ordinary = [10001, 10002, 10004, 10005, 10006] if reverse else list(
-        range(10001, 10008)
-    )
+    expected_ordinary = [10001, 10002]
+    if not reverse:
+        expected_ordinary.append(10003)
+    expected_ordinary.extend([10004, 10005, 10105, 10006])
+    if not reverse:
+        expected_ordinary.extend([10106, 10007])
     assert [row["dest_port"] for row in ordinary] == expected_ordinary
     assert all("metadata" not in row["alert"] for row in ordinary)
 

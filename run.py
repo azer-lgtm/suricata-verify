@@ -287,6 +287,9 @@ class SuricataConfig:
         for line in output.splitlines():
             if line.decode().startswith("Features:"):
                 self.features = set(line.decode().split()[1:])
+            # 8.0.5 reports this separately from the Features line.
+            if line.strip().startswith(b"Unix socket enabled:") and line.split()[-1] == b"yes":
+                self.features.add("UNIX_SOCKET")
             if "Suricata Configuration" in line.decode():
                 start_support = True
             if start_support and "support:" in line.decode():
