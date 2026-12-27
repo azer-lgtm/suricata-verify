@@ -2,15 +2,15 @@
 
 """Build the checked-in protocol conversations for reload-loggers tests.
 
-Run with ``python3 generate_traffic.py`` to regenerate the traffic and
-flow fixtures. This script needs Scapy; the Verify test itself uses the
+Run with ``python3 generate_traffic.py`` to regenerate all PCAP
+fixtures. This script needs Scapy; the Verify test itself uses the
 checked-in PCAPs and does not need Scapy installed at runtime.
 """
 
 from pathlib import Path
 import sys
 
-from scapy.all import ARP, Ether, IP, Raw, TCP, rdpcap, wrpcap
+from scapy.all import ARP, DNS, DNSQR, Ether, IP, Raw, TCP, UDP, rdpcap, wrpcap
 
 
 def tcp_session(client_port, server_port, exchanges, timestamp):
@@ -132,6 +132,15 @@ def make_capture(path, generation):
     wrpcap(str(path), packets)
 
 
+def write_timed_frames(path, generation, packets):
+    frames = []
+    for index, packet in enumerate(packets):
+        frame = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / packet
+        frame.time = 1_700_000_000 + generation + index * 0.01
+        frames.append(frame)
+    wrpcap(str(path), frames)
+
+
 def make_flow_capture(path, generation):
     """Reuse a closed TCP tuple to emit one flow before the next reload."""
     packets = []
@@ -143,17 +152,38 @@ def make_flow_capture(path, generation):
             IP(src="198.51.100.1", dst="192.0.2.1") /
             TCP(sport=80, dport=port, flags="RA", ack=seq + 1),
         ])
-    frames = []
-    for index, packet in enumerate(packets):
-        frame = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / packet
-        frame.time = 1_700_000_000 + generation + index * 0.01
-        frames.append(frame)
-    wrpcap(str(path), frames)
+    write_timed_frames(path, generation, packets)
+
+
+def make_event_capture(path, generation):
+    """Continue the preceding DNS transaction and dropped flow across toggles."""
+    client = "192.0.2.1"
+    server = "198.51.100.1"
+    request = IP(src=client, dst=server)
+    reply = IP(src=server, dst=client)
+    query = DNSQR(qname="example.test")
+    port = 12000 + generation
+    packets = []
+    if generation:
+        packets.extend([
+            request / UDP(sport=port - 1, dport=11999) / b"later",
+            reply / UDP(sport=11999, dport=port - 1) / b"reverse",
+            reply / UDP(sport=53, dport=port - 1) /
+            DNS(id=generation, qr=1, opcode=9, qd=query),
+        ])
+    packets.extend([
+        request / UDP(sport=port, dport=11999) / b"block",
+        request / UDP(sport=port, dport=53) / DNS(id=generation + 1, opcode=9, qd=query),
+        request / UDP(sport=port, dport=9000, len=7),
+        request / TCP(sport=port, dport=80, flags="SF"),
+    ])
+    write_timed_frames(path, generation, packets)
 
 
 def main():
     directory = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent
     for generation in range(3):
+        make_event_capture(directory / f"events-{generation}.pcap", generation)
         make_flow_capture(directory / f"flow-{generation}.pcap", generation)
     for generation in range(5):
         make_capture(directory / f"traffic-{generation}.pcap", generation)

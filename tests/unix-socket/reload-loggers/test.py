@@ -45,6 +45,42 @@ def engine_args(directory):
     ]
 
 
+def check_startup(directory, entries, strict):
+    write_config(directory / "suricata.yaml", entries, strict)
+    result = subprocess.run(
+        [*engine_args(directory), "-T", "--set",
+         f"engine.init-failure-fatal={str(strict).lower()}"],
+        capture_output=True, text=True, timeout=20
+    )
+    logs = result.stdout + result.stderr
+    (directory / f"strict-{strict}.log").write_text(logs)
+    return result.returncode, logs
+
+
+def exclusive_owners():
+    for kind in ("anomaly", "drop"):
+        ordinary = eve(enabled=True, filename="ordinary.json", types=[kind])
+        dormant = eve(id="audit", enabled=False, reload=True, types=[kind])
+        other = eve(id="other", enabled=False, reload=True, types=[kind])
+        for index, entries in enumerate(([ordinary, dormant], [dormant, ordinary],
+                                         [dormant, other])):
+            directory = OUTPUT / f"owners-{kind}-{index}"
+            directory.mkdir()
+            for strict in (True, False):
+                status, logs = check_startup(directory, entries, strict)
+                assert status == 1 and f"only one '{kind}' logger" in logs, logs
+
+    directory = OUTPUT / "owners-valid"
+    directory.mkdir()
+    entries = [
+        eve(enabled=True, filename="ordinary.json",
+            types=["alert", {"anomaly": {"enabled": False}}, {"drop": {"enabled": False}}]),
+        eve(id="audit", enabled=False, reload=True, types=["anomaly", "drop"]),
+    ]
+    status, logs = check_startup(directory, entries, True)
+    assert status == 0, logs
+
+
 def startup_checks():
     ordinary = eve(enabled=True, filename="ordinary.json", types=["alert", "drop"])
     dormant = dict(id="audit", reload=True, enabled=False, filename="never/audit.json",
@@ -68,13 +104,11 @@ def startup_checks():
         ([eve(**(dormant | {"filetype": "redis"}))], "regular file"),
         ([eve(**(dormant | {"type": "unix_stream"}))], "regular file"),
         ([eve(**(dormant | {"threaded": True}))], "regular file"),
-        ([eve(**(dormant | {"append": False}))], "regular file"),
+        ([eve(**(dormant | {"append": "invalid"}))], "boolean value"),
         ([eve(**(dormant | {"sensor-id": 12}))], "sensor-id"),
         ([eve(**(dormant | {"ethernet": True}))], "ethernet"),
         ([eve(**(dormant | {"enabled": "\0"}))], "boolean value"),
-        ([eve(**(dormant | {"types": ["alert", "drop"]}))], "event type drop"),
         ([eve(**(dormant | {"types": ["alert", "files"]}))], "event type files"),
-        ([eve(**(dormant | {"types": ["alert", "anomaly"]}))], "event type anomaly"),
         ([eve(**(dormant | {"types": []}))], "enabled event type"),
     ]
     for index, (outputs, reason) in enumerate(invalid_outputs):
@@ -82,16 +116,9 @@ def startup_checks():
         directory.mkdir()
         for strict in (True, False):
             entries = outputs + [ordinary] if strict else [ordinary] + outputs
-            write_config(directory / "suricata.yaml", entries, strict)
-            result = subprocess.run(
-                [*engine_args(directory), "-T", "--set",
-                 f"engine.init-failure-fatal={str(strict).lower()}"],
-                capture_output=True, text=True, timeout=20
-            )
-            logs = result.stdout + result.stderr
-            (directory / f"strict-{strict}.log").write_text(logs)
+            status, logs = check_startup(directory, entries, strict)
             assert reason in logs, logs
-            assert result.returncode == int(strict), logs
+            assert status == int(strict), logs
             assert not (directory / "never").exists()
             if not strict:
                 assert (directory / "ordinary.json").exists(), logs
@@ -260,12 +287,12 @@ def rotate_into_directory(engine, audit):
     wait_for(lambda: engine.log.read_text().count(error) > attempts, "rotation open failure")
 
 
-def transitions(engine, reverse):
+def transitions(engine, *, reverse, append):
     id = LONG_ID if reverse else "a"
     active = eve(id="always", enabled=True, filename="always.json",
                  types=[{"alert": {"metadata": False}}])
     configured_filename = "subdir/audit.json" if reverse else "yaml-only.json"
-    dormant = dict(id=id, reload=True, enabled=False, filename=configured_filename,
+    dormant = dict(id=id, reload=True, enabled=False, append=append, filename=configured_filename,
                    types=["alert"], **{"buffer-size": "64kb"})
     audit = engine.directory / "subdir/audit.json"
     original = engine.directory / "old.json"
@@ -387,7 +414,7 @@ def transitions(engine, reverse):
     assert all("metadata" not in row["alert"] for row in ordinary)
 
 
-def included_target(engine, _):
+def included_target(engine):
     include = engine.directory / "outputs.yaml"
     target = dict(id="audit", reload=True, enabled=False, filename="audit.json", types=["alert"])
     write_config(engine.yaml, [])
@@ -404,7 +431,7 @@ def included_target(engine, _):
     assert ports(audit) == [10401, 10402]
 
 
-def two_reloadable_instances(engine, _):
+def two_reloadable_instances(engine):
     first_id, second_id = "north", "south"
     first_path = engine.directory / "north.json"
     second_path = engine.directory / "south.json"
@@ -453,7 +480,7 @@ def pinned_enabled(engine, enabled):
     assert audit.exists() == enabled
 
 
-def shutdown_during_reload(engine, _):
+def shutdown_during_reload(engine):
     active = eve(enabled=True, filename="always.json", types=["alert"])
     target = dict(id="audit", reload=True, enabled=False, filename="audit.json", types=["alert"])
     write_config(engine.yaml, [active, eve(**target)])
@@ -493,7 +520,7 @@ def event_count(path, event_type):
     return sum(row.get("event_type") == event_type for row in records(path))
 
 
-def reload_event_types(engine, _):
+def reload_event_types(engine):
     event_types = ("ftp", "http", "rdp", "ssh")
     paths = {kind: engine.directory / f"{kind}.json" for kind in event_types}
     configs = {
@@ -548,61 +575,158 @@ def reload_event_types(engine, _):
         assert event_count(paths[kind], kind) == expected, kind
 
 
+def set_enabled(engine, outputs, logger_id, enabled):
+    target, = (entry["eve-log"] for entry in outputs
+               if entry["eve-log"].get("id") == logger_id)
+    target["enabled"] = enabled
+    write_config(engine.yaml, outputs)
+    engine.reload(logger_id)
+
+
+def replay_toggles(engine, outputs, logger_id, fixture, check_stage=None):
+    for generation, enabled in enumerate((True, False, True)):
+        set_enabled(engine, outputs, logger_id, enabled)
+        engine.queue_fixture(fixture, generation)
+        if check_stage:
+            check_stage(generation, enabled)
+
+
 def reload_single_event_type(engine, kind, event_type, fixture, per_capture, options=()):
     path = engine.directory / f"{kind}.json"
     event_config = {"stream": {"all": True}} if kind == "stream" else kind
     output = dict(id=kind, reload=True, enabled=False, append=True,
                   filename=path.name, types=[event_config])
-    write_config(engine.yaml, [eve(**output)])
+    outputs = [eve(**output)]
+    write_config(engine.yaml, outputs)
     expected = 0
-    with engine.run(*options):
-        for generation, enabled in enumerate((True, False, True)):
-            output["enabled"] = enabled
-            write_config(engine.yaml, [eve(**output)])
-            engine.reload(kind)
-            engine.queue_fixture(fixture, generation)
-            if enabled:
-                expected += per_capture
-            wait_for(lambda: event_count(path, event_type) == expected,
-                     f"{expected} {event_type} events after capture {generation}")
 
+    def check_stage(generation, enabled):
+        nonlocal expected
+        if enabled:
+            expected += per_capture
+        wait_for(lambda: event_count(path, event_type) == expected,
+                 f"{expected} {event_type} events after capture {generation}")
+
+    with engine.run(*options):
+        replay_toggles(engine, outputs, kind, fixture, check_stage)
         # Exclude replacement flows and synthetic stream events emitted at shutdown.
-        output["enabled"] = False
-        write_config(engine.yaml, [eve(**output)])
-        engine.reload(kind)
+        set_enabled(engine, outputs, kind, False)
     assert event_count(path, event_type) == expected
 
 
-def reload_flow_events(engine, _):
+def reload_flow_events(engine):
     reload_single_event_type(engine, "flow", "flow", "flow", 1)
     flows = records(engine.directory / "flow.json")
     assert [row["src_port"] for row in flows] == [10000, 10002], flows
 
 
-def reload_stream_events(engine, _):
+def reload_stream_events(engine):
     reload_single_event_type(engine, "stream", "stream_tcp", "traffic", 483,
                              ("--set", "stream.bypass=yes"))
 
 
+def startup_truncation(engine):
+    outputs = []
+    for name, append in (("fresh", False), ("history", True), ("late", False)):
+        path = engine.directory / f"{name}.json"
+        path.write_text('{"dest_port":9000}\n')
+        outputs.append(eve(id=name, enabled=name != "late", reload=True, append=append,
+                           filename=path.name, types=["alert"]))
+    fresh = engine.directory / "fresh.json"
+    history = engine.directory / "history.json"
+    late = engine.directory / "late.json"
+    write_config(engine.yaml, outputs)
+    with engine.run():
+        assert fresh.read_bytes() == b""
+        assert ports(history) == [9000]
+        assert ports(late) == [9000]
+        engine.send(10501, fresh)
+        set_enabled(engine, outputs, "late", True)
+        engine.reload("fresh")
+        engine.request("reopen-log-files")
+        engine.send(10502, fresh)
+        for enabled in (False, True):
+            set_enabled(engine, outputs, "fresh", enabled)
+        engine.send(10503, fresh)
+    assert ports(fresh) == [10501, 10502, 10503]
+    assert ports(history) == [9000, 10501, 10502, 10503]
+    assert ports(late) == [9000, 10502, 10503]
+
+
+def exclusive_events(engine, *, flows, ips, verdict, expected_drops, dns=True):
+    peer = eve(enabled=True, filename="peer.json", types=["alert", "dns"] if dns else ["alert"])
+    target = dict(id="audit", enabled=True, reload=True, filename="audit.json", types=[
+        {"anomaly": {"types": {"decode": True, "stream": True, "applayer": True}}},
+        {"drop": {"flows": flows}},
+    ])
+    outputs = [peer, eve(**target)]
+    write_config(engine.yaml, outputs)
+    args = ["--simulate-ips"] if ips else []
+    with engine.run(*args):
+        replay_toggles(engine, outputs, "audit", "events")
+
+    # The DNS response and reverse-direction packet in stage 2 belong to
+    # transactions and flows started while the logger was dormant.
+    rows = records(engine.directory / "audit.json")
+    anomalies = [(r["anomaly"]["event"], r["src_port"], r["dest_port"])
+                 for r in rows if r["event_type"] == "anomaly"]
+    expected_anomalies = [
+        ("invalid_opcode", 12000, 53),
+        ("decoder.udp.len_invalid", 0, 0),
+        ("stream.fin_but_no_session", 12000, 80),
+        ("invalid_opcode", 53, 12001),
+        ("invalid_opcode", 12002, 53),
+        ("decoder.udp.len_invalid", 0, 0),
+        ("stream.fin_but_no_session", 12002, 80),
+    ]
+    # Wildcard transaction logging requires a registered protocol logger.
+    if not dns:
+        expected_anomalies = [row for row in expected_anomalies if row[0] != "invalid_opcode"]
+    assert anomalies == expected_anomalies, anomalies
+    drops = [(r["src_port"], r["dest_port"]) for r in rows
+             if r["event_type"] == "drop" and r["proto"] == "UDP"]
+    if not ips:
+        assert not any(r["event_type"] == "drop" for r in rows)
+    assert drops == expected_drops, drops
+
+    peer_rows = records(engine.directory / "peer.json")
+    alerts = [(r["src_port"], r["alert"]["action"]) for r in peer_rows
+              if r["event_type"] == "alert" and r["alert"]["signature_id"] == 2]
+    assert alerts == [(port, verdict) for port in (12000, 12001, 12002)], alerts
+    assert sum(r["event_type"] == "dns" for r in peer_rows) == (5 if dns else 0)
+
+
 def main():
     startup_checks()
+    exclusive_owners()
     with tempfile.TemporaryDirectory(prefix="sv-reload-") as tmp:
         sock = Path(tmp) / "socket"
-        for name, check, flag in [
-            ("included-target", included_target, None),
-            ("forward", transitions, False),
-            ("reverse", transitions, True),
-            ("pinned-off", pinned_enabled, False),
-            ("pinned-on", pinned_enabled, True),
-            ("two-reloadable", two_reloadable_instances, None),
-            ("protocol-events", reload_event_types, None),
-            ("flow-events", reload_flow_events, None),
-            ("stream-events", reload_stream_events, None),
-            ("shutdown", shutdown_during_reload, None),
+        for name, check, options in [
+            ("startup-truncation", startup_truncation, {}),
+            ("drop-start", exclusive_events, dict(
+                flows="start", ips=True, verdict="blocked",
+                expected_drops=[(12000, 11999), (11999, 12001), (12002, 11999)])),
+            ("drop-all", exclusive_events, dict(
+                flows="all", ips=True, verdict="blocked",
+                expected_drops=[(12000, 11999), (12001, 11999), (11999, 12001), (12002, 11999)])),
+            ("anomaly-ids", exclusive_events, dict(
+                flows="start", ips=False, verdict="allowed", expected_drops=[])),
+            ("anomaly-no-dns", exclusive_events, dict(
+                flows="start", ips=False, verdict="allowed", expected_drops=[], dns=False)),
+            ("included-target", included_target, {}),
+            ("forward", transitions, dict(reverse=False, append=True)),
+            ("reverse", transitions, dict(reverse=True, append=False)),
+            ("pinned-off", pinned_enabled, dict(enabled=False)),
+            ("pinned-on", pinned_enabled, dict(enabled=True)),
+            ("two-reloadable", two_reloadable_instances, {}),
+            ("protocol-events", reload_event_types, {}),
+            ("flow-events", reload_flow_events, {}),
+            ("stream-events", reload_stream_events, {}),
+            ("shutdown", shutdown_during_reload, {}),
         ]:
             directory = OUTPUT / name
             directory.mkdir()
-            check(Engine(directory, sock), flag)
+            check(Engine(directory, sock), **options)
 
 
 if __name__ == "__main__":

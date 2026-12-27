@@ -1,1 +1,2 @@
 alert udp any any -> any any (msg:"reload-loggers test"; metadata: purpose reload_test; sid:1; rev:1;)
+drop:flow udp any any -> any 11999 (msg:"reload-loggers drop"; content:"block"; sid:2; rev:1;)
