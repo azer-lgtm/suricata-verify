@@ -13,3 +13,15 @@ counts. The flow and stream cases each enable, disable and re-enable one
 output in the same process. Each synthetic flow capture reuses a closed
 TCP tuple to produce a flow record before the next reload. The test
 disables logging before shutdown to exclude the replacement sessions.
+
+Seeded files distinguish startup truncation from delayed activation,
+reopening and reactivation. Duplicate anomaly and drop owners are tested
+with enabled and dormant outputs under both startup error policies.
+
+The events captures carry DNS transactions and dropped UDP flows across
+reloads. An invalid DNS opcode, a short UDP length and TCP SYN+FIN exercise
+application, decoder and stream anomalies. The tests compare IDS with
+simulated IPS and check both drop logging modes while a separate EVE
+output continues recording alerts. An additional IDS run omits the DNS
+logger and checks that DNS transaction anomalies disappear while decoder
+and stream anomalies remain.
